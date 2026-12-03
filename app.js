@@ -14,6 +14,22 @@ const { MQTTProtocol } = require('./mqtt-protocol');
 const { ConfigManager } = require('./utils/config-manager');
 const { CallManager } = require('./utils/call-manager');
 const { validateMqttCredentials } = require('./utils/mqtt_config_v2');
+const {
+    UDP_TYPE_AUDIO,
+    UDP_TYPE_PROBE_PING,
+    buildPong,
+    ConnectionIdAllocator
+} = require('./utils/udp-probe');
+
+/** UDP 序号比较，处理 uint32 回绕 */
+function isNewerSequence(sequence, lastSequence) {
+    return ((sequence - lastSequence) | 0) > 0;
+}
+
+// 探活巡检参数：PROBE_STALE_MS ≈ 探测周期(30s) + 轮预算(5s) + 余量，单位均为秒
+const PROBE_FIRST_PING_GRACE_MS = 10000;
+const PROBE_STALE_MS = 45000;
+const PROBE_SUMMARY_INTERVAL = Math.max(1, parseInt(process.env.PROBE_SUMMARY_INTERVAL_S, 10) || 60);
 
 // libopus-wasm 编码器缓存（用于生成静音帧）
 let opusEncoderPromise = null;
@@ -78,6 +94,8 @@ class WebSocketBridge extends Emitter {
         this.wsClient = null;
         this.protocolVersion = protocolVersion;
         this.deviceSaidGoodbye = false;
+        this.sessionId = null;
+        this.startTime = Date.now();
         this.initializeChatServer();
     }
 
@@ -152,7 +170,17 @@ class WebSocketBridge extends Emitter {
                     this.connection.sendUdpMessage(opus, timestamp);
                 } else {
                     // JSON数据通过MQTT发送
-                    const message = JSON.parse(data.toString());
+                    let message = null;
+                    try {
+                        message = JSON.parse(data.toString());
+                    } catch (e) {
+                        console.warn(`AI 服务端下发非法 JSON，已忽略: ${e.message}`);
+                        return;
+                    }
+                    if (!message || typeof message !== 'object' || Array.isArray(message)) {
+                        console.warn('AI 服务端下发非对象消息，已忽略');
+                        return;
+                    }
                     if (message.type === 'hello') {
                         resolve(message);
                     } else if (message.type === 'mcp' &&
@@ -225,7 +253,16 @@ class MQTTConnection {
             remoteAddress: null,
             cookie: null,
             localSequence: 0,
-            remoteSequence: 0
+            remoteSequence: 0,
+            hasRemoteSequence: false,
+            // udp_probe 协商状态
+            probeEnabled: false,
+            probeSeq: 0,
+            probeLastAt: 0,
+            probeCount: 0,
+            probeLogged: false,
+            probeWarnedNoPing: false,
+            probeWarnedStale: false
         };
         this.headerBuffer = Buffer.alloc(16);
         this.mcpPendingRequests = {};
@@ -382,13 +419,29 @@ class MQTTConnection {
             qos: publishData.qos
         });
 
-        if (publishData.qos !== 0) {
+        if (publishData.qos === 2) {
             debug('不支持的 QoS 级别:', publishData.qos, '关闭连接');
             this.close();
             return;
         }
 
-        const json = JSON.parse(publishData.payload);
+        // QoS 1 先 ACK，坏负载不重传
+        if (publishData.qos === 1 && publishData.packetId !== null && publishData.packetId !== undefined) {
+            this.protocol.sendPuback(publishData.packetId);
+        }
+
+        let json = null;
+        try {
+            json = JSON.parse(publishData.payload);
+        } catch (e) {
+            console.warn(`${this.clientId} 收到非法 JSON 负载，已忽略: ${e.message}`);
+            return;
+        }
+        if (!json || typeof json !== 'object' || Array.isArray(json)) {
+            console.warn(`${this.clientId} 负载不是 JSON 对象，已忽略`);
+            return;
+        }
+
         if (json.type === 'hello') {
             if (json.version !== 3) {
                 debug('不支持的协议版本:', json.version, '关闭连接');
@@ -435,6 +488,16 @@ class MQTTConnection {
     }
 
     async parseHelloMessage(json) {
+        const probe = this.server.resolveProbeCapability(json.features);
+        if (!probe.ok) {
+            console.error(`${this.clientId} udp_probe 协商失败: ${probe.reason}`);
+            this.sendMqttMessage(JSON.stringify({ type: 'error', message: `invalid features: ${probe.reason}` }));
+            this.close();
+            return;
+        }
+
+        debug(`UDP 探活协商: ${this.clientId} ${probe.enabled ? '开启' : '未开启(legacy)'}`);
+
         this.udp = {
             ...this.udp,
             key: crypto.randomBytes(16),
@@ -442,23 +505,41 @@ class MQTTConnection {
             encryption: 'aes-128-ctr',
             remoteSequence: 0,
             localSequence: 0,
-            startTime: Date.now()
+            startTime: Date.now(),
+            hasRemoteSequence: false,
+            probeEnabled: probe.enabled,
+            probeSeq: 0,
+            probeLastAt: 0,
+            probeCount: 0,
+            probeLogged: false,
+            probeWarnedNoPing: false,
+            probeWarnedStale: false
         }
 
         if (this.bridge) {
             debug(`${this.clientId} 收到重复 hello 消息，关闭之前的 bridge`);
+            this.bridge.superseded = true;
             this.bridge.close();
             await new Promise(resolve => setTimeout(resolve, 100));
         }
-        this.bridge = new WebSocketBridge(this, json.version, this.macAddress, this.uuid, this.userData);
-        this.bridge.on('close', () => {
-            const seconds = (Date.now() - this.udp.startTime) / 1000;
-            console.log(`通话结束: ${this.clientId} Session: ${this.udp.session_id} Duration: ${seconds}s`);
-            // 通话状态下不发送 goodbye 消息
-            if (!this.server.callManager.isInCall(this.macAddress)) {
-                this.sendMqttMessage(JSON.stringify({ type: 'goodbye', session_id: this.udp.session_id }));
+        const bridge = new WebSocketBridge(this, json.version, this.macAddress, this.uuid, this.userData);
+        this.bridge = bridge;
+        bridge.on('close', () => {
+            const seconds = (Date.now() - bridge.startTime) / 1000;
+            // 被新 hello 顶替
+            if (bridge.superseded) {
+            } else if (!bridge.sessionId) {
+                // 会话未建立，无 goodbye 可回
+                debug(`${this.clientId} 会话未建立，跳过 goodbye`);
+            } else {
+                console.log(`通话结束: ${this.clientId} Session: ${bridge.sessionId} Duration: ${seconds}s`);
+                if (!this.server.callManager.isInCall(this.macAddress) && !bridge.deviceSaidGoodbye) {
+                    this.sendMqttMessage(JSON.stringify({ type: 'goodbye', session_id: bridge.sessionId }));
+                }
             }
-            this.bridge = null;
+            if (this.bridge === bridge) {
+                this.bridge = null;
+            }
             if (this.closing) {
                 this.protocol.close();
             }
@@ -480,9 +561,12 @@ class MQTTConnection {
                 }
             }
 
-            const helloReply = await this.bridge.connect(json.audio_params, json.features);
+            const helloReply = await bridge.connect(json.audio_params, json.features);
+            if (bridge.superseded) return;
             this.udp.session_id = helloReply.session_id;
-            this.sendMqttMessage(JSON.stringify({
+            bridge.sessionId = helloReply.session_id;
+
+            const reply = {
                 type: 'hello',
                 version: json.version,
                 session_id: this.udp.session_id,
@@ -495,8 +579,13 @@ class MQTTConnection {
                     nonce: this.udp.nonce.toString('hex'),
                 },
                 audio_params: helloReply.audio_params
-            }));
+            };
+            if (this.udp.probeEnabled) {
+                reply.features = { udp_probe: true };
+            }
+            this.sendMqttMessage(JSON.stringify(reply));
         } catch (error) {
+            if (bridge.superseded) return;
             this.sendMqttMessage(JSON.stringify({ type: 'error', message: '处理 hello 消息失败' }));
             console.error(`${this.clientId} 处理 hello 消息失败: ${error}`);
         }
@@ -525,14 +614,21 @@ class MQTTConnection {
         }
 
         if (json.type === 'goodbye') {
-            this.bridge.close();
+            if (this.bridge) {
+                this.bridge.deviceSaidGoodbye = true;
+                this.bridge.close();
+            }
             this.bridge = null;
             return;
         }
 
-        if (json.type === 'udp_timeout') {
-            console.log(`设备 ${this.clientId} 报告 UDP 接收超时，重置会话`);
-            this.bridge.close();
+        if (json.type === 'udp_timeout' ||
+            json.type === 'udp_probe_timeout' ||
+            json.type === 'udp_probe_auth_error') {
+            console.log(`设备 ${this.clientId} 报告 UDP 异常(${json.type})，重置会话`);
+            if (this.bridge) {
+                this.bridge.close();
+            }
             this.bridge = null;
             return;
         }
@@ -573,10 +669,12 @@ class MQTTConnection {
         if (!this.bridge) {
             return;
         }
-        if (this.udp.remoteAddress !== rinfo) {
-            this.udp.remoteAddress = rinfo;
+        const remote = this.udp.remoteAddress;
+        if (!remote || remote.address !== rinfo.address || remote.port !== rinfo.port) {
+            this.udp.remoteAddress = { address: rinfo.address, port: rinfo.port };
         }
-        if (sequence < this.udp.remoteSequence) {
+        // 序号过滤：uint32 回绕安全，首包豁免
+        if (this.udp.hasRemoteSequence && !isNewerSequence(sequence, this.udp.remoteSequence)) {
             return;
         }
 
@@ -591,6 +689,7 @@ class MQTTConnection {
             console.log(`收到UDP音频数据从${this.clientId}转发到WebSocket，长度: ${payload.length}, 时间戳: ${timestamp}, 序列号: ${sequence}`);
             this.bridge.sendAudio(payload, timestamp);
             this.udp.remoteSequence = sequence;
+            this.udp.hasRemoteSequence = true;
         } catch (decryptionError) {
             console.error(`UDP 解密失败: ${decryptionError.message}`, {
                 sequence: sequence,
@@ -715,6 +814,8 @@ class MQTTServer {
         this.publicIp = process.env.PUBLIC_IP || 'mqtt.xiaozhi.me';
         this.connections = new Map(); // connectionId -> MQTTConnection
         this.clientIdMap = new Map(); // clientId -> MQTTConnection
+        // connectionId 兼作 UDP 探测包 SSRC
+        this.idAllocator = new ConnectionIdAllocator();
         this.keepAliveTimer = null;
         this.keepAliveCheckInterval = 1000; // 默认每1秒检查一次
 
@@ -726,12 +827,7 @@ class MQTTServer {
     }
 
     generateNewConnectionId() {
-        // 生成一个32位不重复的整数
-        let id;
-        do {
-            id = Math.floor(Math.random() * 0xFFFFFFFF);
-        } while (this.connections.has(id));
-        return id;
+        return this.idAllocator.allocate();
     }
 
     start() {
@@ -750,7 +846,10 @@ class MQTTServer {
         this.udpServer.on('message', this.onUdpMessage.bind(this));
         this.udpServer.on('error', err => {
             console.error('UDP 错误', err);
-            setTimeout(() => { process.exit(1); }, 1000);
+            // 仅绑定失败时退出
+            if (err.code === 'EADDRINUSE' || err.code === 'EACCES') {
+                setTimeout(() => { process.exit(1); }, 1000);
+            }
         });
         this.udpServer.bind(this.udpPort, () => {
             console.warn(`UDP 服务器正在监听 ${this.publicIp}:${this.udpPort}`);
@@ -792,7 +891,63 @@ class MQTTServer {
                 this.lastActiveConnectionCount = activeCount;
                 this.lastConnectionCount = this.connections.size;
             }
+
+            // 探活健康巡检与周期性摘要
+            for (const connection of this.connections.values()) {
+                this.checkProbeHealth(connection);
+            }
+            this.probeSummaryTick = (this.probeSummaryTick || 0) + 1;
+            if (this.probeSummaryTick >= PROBE_SUMMARY_INTERVAL) {
+                this.probeSummaryTick = 0;
+                this.logProbeSummary();
+            }
         }, this.keepAliveCheckInterval);
+    }
+
+    /** 该连接是否纳入探活巡检 */
+    isProbeMonitored(connection) {
+        if (!connection.udp.probeEnabled) return false;
+        return connection.isAlive() || this.callManager.isInCall(connection.macAddress);
+    }
+
+    /** 探活巡检：缺失/中断各告警一次，恢复时清除 */
+    checkProbeHealth(connection) {
+        const udp = connection.udp;
+        if (!this.isProbeMonitored(connection)) return;
+
+        const now = Date.now();
+        if (!udp.probeCount) {
+            if (!udp.probeWarnedNoPing && now - udp.startTime > PROBE_FIRST_PING_GRACE_MS) {
+                udp.probeWarnedNoPing = true;
+                console.warn(`UDP 探活未收到 PING: ${connection.clientId} (会话已 ${Math.round((now - udp.startTime) / 1000)}s，检查 UDP 端口与防火墙)`);
+            }
+            return;
+        }
+
+        if (now - udp.probeLastAt > PROBE_STALE_MS) {
+            if (!udp.probeWarnedStale) {
+                udp.probeWarnedStale = true;
+                console.warn(`UDP 探活中断: ${connection.clientId} 已 ${Math.round((now - udp.probeLastAt) / 1000)}s 无新 PING (seq=${udp.probeSeq})`);
+            }
+        } else if (udp.probeWarnedStale) {
+            udp.probeWarnedStale = false;
+            debug(`UDP 探活恢复: ${connection.clientId} seq=${udp.probeSeq}`);
+        }
+    }
+
+    /** 周期打印已协商会话的探测摘要 */
+    logProbeSummary() {
+        const sessions = Array.from(this.connections.values())
+            .filter(connection => this.isProbeMonitored(connection));
+        if (!sessions.length) return;
+
+        const now = Date.now();
+        const detail = sessions.map(connection => {
+            const udp = connection.udp;
+            if (!udp.probeCount) return `${connection.clientId}=无PING`;
+            return `${connection.clientId}=seq${udp.probeSeq}/${Math.round((now - udp.probeLastAt) / 1000)}s前`;
+        });
+        debug(`UDP 探活: ${detail.join(', ')}`);
     }
 
     /**
@@ -840,6 +995,9 @@ class MQTTServer {
             this.connections.delete(connection.connectionId);
         }
 
+        // 释放 SSRC 占用
+        this.idAllocator.release(connection.connectionId);
+
         if (connection.clientId && this.clientIdMap.has(connection.clientId)) {
             if (this.clientIdMap.get(connection.clientId).connectionId === connection.connectionId) {
                 this.clientIdMap.delete(connection.clientId);
@@ -848,7 +1006,64 @@ class MQTTServer {
     }
 
     sendUdpMessage(message, remoteAddress) {
-        this.udpServer.send(message, remoteAddress.port, remoteAddress.address);
+        if (!this.udpServer || !remoteAddress) return;
+        this.udpServer.send(message, remoteAddress.port, remoteAddress.address, (err) => {
+            if (err) debug('UDP 发送失败:', err.message, remoteAddress);
+        });
+    }
+
+    /** udp_probe 是否开放（配置 udp_probe.enabled，缺省开启） */
+    isProbeEnabled() {
+        const probeConfig = configManager.get('udp_probe');
+        if (!probeConfig) return true;
+        return probeConfig.enabled !== false;
+    }
+
+    /** 解析 hello.features.udp_probe，返回 {ok, enabled, reason} */
+    resolveProbeCapability(features) {
+        // features 存在时必须是对象（null/数组/其他类型均为协商错误，见协议 §2 规则 3）
+        if (features !== undefined && (features === null || typeof features !== 'object' || Array.isArray(features))) {
+            return { ok: false, reason: 'features 必须是对象' };
+        }
+        const declared = features === undefined ? undefined : features.udp_probe;
+        if (declared !== undefined && typeof declared !== 'boolean') {
+            return { ok: false, reason: 'features.udp_probe 必须是布尔值' };
+        }
+        return { ok: true, enabled: this.isProbeEnabled() && declared === true };
+    }
+
+    /** 应答 PING(0x02)：校验固定字段与 HMAC 后回 PONG(0x03) */
+    handleProbePacket(message, rinfo) {
+        if (!this.isProbeEnabled()) return;
+
+        const ssrc = message.readUInt32BE(4);
+        const connection = this.connections.get(ssrc);
+        if (!connection) return;
+        const udp = connection.udp;
+        // probeEnabled 为 true 蕴含 hello 已完成、key 已生成
+        if (!udp.probeEnabled) return;
+
+        const result = buildPong(udp.key, message);
+        if (!result) {
+            debug(`UDP 探活包校验失败: ${connection.clientId}`);
+            return;
+        }
+
+        this.udpServer.send(result.pong, rinfo.port, rinfo.address, (err) => {
+            if (err) debug('PONG 发送失败:', err.message);
+        });
+
+        // 不改写已有音频绑定
+        if (!udp.remoteAddress) {
+            udp.remoteAddress = { address: rinfo.address, port: rinfo.port };
+        }
+        udp.probeSeq = result.header.probeSeq;
+        udp.probeLastAt = Date.now();
+        udp.probeCount = (udp.probeCount || 0) + 1;
+        if (!udp.probeLogged) {
+            udp.probeLogged = true;
+            debug(`UDP 探活通道已建立: ${connection.clientId} <- ${rinfo.address}:${rinfo.port} (session=${udp.session_id})`);
+        }
     }
 
     onUdpMessage(message, rinfo) {
@@ -860,7 +1075,11 @@ class MQTTServer {
 
         try {
             const type = message.readUInt8(0);
-            if (type !== 1) return;
+            if (type === UDP_TYPE_PROBE_PING) {
+                this.handleProbePacket(message, rinfo);
+                return;
+            }
+            if (type !== UDP_TYPE_AUDIO) return;
 
             const payloadLength = message.readUInt16BE(2);
             if (message.length < 16 + payloadLength) return;
@@ -922,7 +1141,6 @@ class MQTTServer {
         }
         for (const connection of this.connections.values()) {
             if (connection.clientId && connection.clientId == clientId) {
-                console.log('connectionid', connection.connectionId);
                 this.clientIdMap.set(connection.clientId, connection);
                 return connection;
             }
@@ -1068,7 +1286,17 @@ app.post('/api/devices/status', authenticateRequest, (req, res) => {
             const connection = server.getConnectionById(clientId);
             deviceStatusMap[clientId] = {
                 isAlive: connection ? connection.isAlive() : false,
-                exists: !!connection
+                exists: !!connection,
+                // udp_probe 观测字段
+                udp: connection ? {
+                    probeEnabled: connection.udp.probeEnabled,
+                    probeLastAt: connection.udp.probeLastAt,
+                    probeSeq: connection.udp.probeSeq,
+                    probeCount: connection.udp.probeCount,
+                    remoteEndpoint: connection.udp.remoteAddress
+                        ? `${connection.udp.remoteAddress.address}:${connection.udp.remoteAddress.port}`
+                        : null
+                } : null
             };
         });
 

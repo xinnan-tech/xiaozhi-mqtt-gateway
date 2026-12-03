@@ -6,6 +6,7 @@ const PacketType = {
     CONNECT: 1,
     CONNACK: 2,
     PUBLISH: 3,
+    PUBACK: 4,
     SUBSCRIBE: 8,
     SUBACK: 9,
     PINGREQ: 12,
@@ -128,9 +129,10 @@ class MQTTProtocol extends EventEmitter {
     }
 
     /**
-     * 解析MQTT报文中的Remaining Length字段
+     * 解析 Remaining Length
+     * 'Malformed'：数据未收全，等下一批；'Invalid'：超过 4 字节，属协议错误
      * @param {Buffer} buffer - 消息缓冲区
-     * @returns {{value: number, bytesRead: number}} 包含解析的值和读取的字节数
+     * @returns {{value: number, bytesRead: number}}
      */
     decodeRemainingLength(buffer) {
         let multiplier = 1;
@@ -139,7 +141,11 @@ class MQTTProtocol extends EventEmitter {
         let digit;
 
         do {
-            if (bytesRead >= 4 || bytesRead >= buffer.length - 1) {
+            // MQTT 规定剩余长度最多 4 字节
+            if (bytesRead >= 4) {
+                throw new Error('Invalid Remaining Length');
+            }
+            if (bytesRead >= buffer.length - 1) {
                 throw new Error('Malformed Remaining Length');
             }
             
@@ -191,7 +197,15 @@ class MQTTProtocol extends EventEmitter {
         // 从可变头部开始位置读取协议名长度
         const protocolLength = message.readUInt16BE(headerLength);
         const protocol = message.toString('utf8', headerLength + 2, headerLength + 2 + protocolLength);
-        
+
+        // 仅接受 MQTT 3.1.1（协议名 MQTT）
+        if (protocol !== 'MQTT') {
+            debug('不支持的协议名:', protocol);
+            this.sendConnack(1, false);
+            this.socket.end();
+            return;
+        }
+
         // 更新位置指针，跳过协议名
         let pos = headerLength + 2 + protocolLength;
         
@@ -429,6 +443,23 @@ class MQTTProtocol extends EventEmitter {
         // 写入有效载荷
         packet.write(payload, payloadStart);
         
+        this.socket.write(packet);
+        this.lastActivity = Date.now();
+    }
+
+    /**
+     * 发送 PUBACK（QoS 1 应答）
+     * @param {number} packetId - 包ID
+     */
+    sendPuback(packetId) {
+        if (!this.socket.writable) return;
+
+        const packet = Buffer.from([
+            PacketType.PUBACK << 4,  // Fixed header
+            2,                       // Remaining length
+            (packetId >> 8) & 0xFF,  // Packet ID MSB
+            packetId & 0xFF           // Packet ID LSB
+        ]);
         this.socket.write(packet);
         this.lastActivity = Date.now();
     }
