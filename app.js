@@ -1236,7 +1236,7 @@ function authenticateRequest(req, res, next) {
     }
 }
 
-// 设备指令下发API - 支持MCP指令并返回设备响应
+// 设备指令下发API - 支持MCP指令、notify异步语音通知并返回设备响应
 app.post('/api/commands/:clientId', authenticateRequest, async (req, res) => {
     try {
         const { clientId } = req.params;
@@ -1261,6 +1261,34 @@ app.post('/api/commands/:clientId', authenticateRequest, async (req, res) => {
                     error: error.message
                 });
             }
+        } else if (command.type === 'notify') {
+            // 处理 notify 异步语音通知命令（协议见 78/xiaozhi-esp32 docs/notify.md）
+            // 设备仅在 Idle 状态接受该消息：直接播放 audio_url 指向的单声道 Ogg Opus 音频并同步显示字幕，
+            // 不打开 UDP 音频通道、不启用麦克风，播完自动回到 Idle
+            const { audio_url, subtitles } = command;
+            if (!audio_url || typeof audio_url !== 'string' || !/^https?:\/\//i.test(audio_url)) {
+                return res.status(400).json({ success: false, error: 'notify 消息必须包含合法的 audio_url（http/https 地址，指向单声道 Ogg Opus 音频）' });
+            }
+            if (subtitles !== undefined) {
+                const subtitlesValid = Array.isArray(subtitles) && subtitles.every(item =>
+                    item && typeof item === 'object' && !Array.isArray(item) &&
+                    typeof item.start_ms === 'number' && Number.isFinite(item.start_ms) && item.start_ms >= 0 &&
+                    typeof item.text === 'string'
+                );
+                if (!subtitlesValid) {
+                    return res.status(400).json({ success: false, error: 'subtitles 必须是 [{start_ms: number, text: string}] 数组' });
+                }
+            }
+            const notifyMessage = { type: 'notify', audio_url };
+            if (subtitles !== undefined) {
+                notifyMessage.subtitles = subtitles;
+            }
+            targetConnection.sendMqttMessage(JSON.stringify(notifyMessage));
+            console.log(`已下发 notify 消息到 ${clientId}: ${audio_url}`);
+            res.json({
+                success: true,
+                data: { message: 'notify 消息已下发' }
+            });
         } else {
             res.status(500).json({ success: false, error: '指令类型无效' });
         }
